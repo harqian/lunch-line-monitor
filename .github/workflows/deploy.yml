@@ -33,7 +33,15 @@ jobs:
       - name: Check both production hostnames
         run: |
           for host in nuevasocratica.com www.nuevasocratica.com; do
-            curl --fail --silent --show-error --retry 5 --retry-all-errors --retry-delay 3 \
-              "https://$host/lunch-line-monitor" > monitor-page.html
-            grep -q 'id="frame-image"' monitor-page.html
+            for attempt in {1..10}; do
+              if curl --fail --silent --show-error "https://$host/lunch-line-monitor" > monitor-page.html \
+                && grep -q 'id="frame-image"' monitor-page.html; then
+                break
+              fi
+              if [ "$attempt" -eq 10 ]; then
+                echo "monitor page unavailable on $host after route propagation"
+                exit 1
+              fi
+              sleep 3
+            done
           done
