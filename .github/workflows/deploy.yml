@@ -30,5 +30,10 @@ jobs:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: b5767c459ae1102e08c8dd559b76ee15
         run: npx --yes wrangler@4.152.0 deploy --keep-vars
-      - name: Check production page
-        run: curl --fail --silent --show-error --retry 5 --retry-all-errors --retry-delay 3 --output /dev/null https://nuevasocratica.com/lunch-line-monitor
+      - name: Check both production hostnames
+        run: |
+          for host in nuevasocratica.com www.nuevasocratica.com; do
+            curl --fail --silent --show-error --retry 5 --retry-all-errors --retry-delay 3 \
+              "https://$host/lunch-line-monitor" > monitor-page.html
+            grep -q 'id="frame-image"' monitor-page.html
+          done
