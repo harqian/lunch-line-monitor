@@ -6,6 +6,16 @@ const ROLE_HEADER = "x-lunch-line-role";
 // one history row per 2 s keeps writes (~43k/day) under the free plan's 100k sqlite rows written per day
 const RECORD_INTERVAL_MILLISECONDS = 2000;
 const MAXIMUM_FEEDBACK_CHARACTERS = 2000;
+// public, unauthenticated feedback: caps keep a flood from spending the daily sqlite write quota or spamming discord
+const MAXIMUM_FEEDBACK_PER_HOUR = 30;
+const MAXIMUM_FEEDBACK_PER_DAY = 100;
+// the camera sends the block grid itself (a 640x480 frame in 14 px blocks is 45x34 pixels), so the server can check
+// from the jpeg header alone that nothing finer than the grid is ever forwarded, instead of trusting a label
+const MAXIMUM_IMAGE_WIDTH = 46;
+const MAXIMUM_IMAGE_HEIGHT = 35;
+const MAXIMUM_IMAGE_BYTES = 8192;
+// /api/count and /api/image.jpg each cost one durable object request (100k/day on the free plan), so the edge reuses an answer this long
+const API_CACHE_SECONDS = 5;
 // retain two extra minutes so the worker-to-object call cannot push a 90-minute request outside the cache
 const RECENT_HISTORY_MILLISECONDS = 92 * 60 * 1000;
 const MAXIMUM_HISTORY_HOURS = 168;
@@ -39,6 +49,36 @@ function packHistoryRows(rows) {
   return payloads;
 }
 
+// width and height from the jpeg start-of-frame header
+function jpegDimensions(bytes) {
+  if (bytes[0] !== 0xff || bytes[1] !== 0xd8) throw new Error("not a jpeg");
+  let offset = 2;
+  while (offset + 9 < bytes.length) {
+    if (bytes[offset] !== 0xff) throw new Error("malformed jpeg segment");
+    const marker = bytes[offset + 1];
+    if (marker === 0xff) {
+      offset += 1;
+      continue;
+    }
+    // c0-cf are start-of-frame markers except c4 (huffman tables), c8 (reserved) and cc (arithmetic coding)
+    if (marker >= 0xc0 && marker <= 0xcf && marker !== 0xc4 && marker !== 0xc8 && marker !== 0xcc) {
+      return { height: (bytes[offset + 5] << 8) | bytes[offset + 6], width: (bytes[offset + 7] << 8) | bytes[offset + 8] };
+    }
+    offset += 2 + ((bytes[offset + 2] << 8) | bytes[offset + 3]);
+  }
+  throw new Error("jpeg has no frame header");
+}
+
+// a jpeg is only forwarded when it is small enough that it can hold nothing finer than the pixel grid
+function gridImageRejection(base64Jpeg) {
+  if (typeof base64Jpeg !== "string") return "no image";
+  const bytes = Uint8Array.from(atob(base64Jpeg), (character) => character.charCodeAt(0));
+  if (bytes.length > MAXIMUM_IMAGE_BYTES) return `image is ${bytes.length} bytes, more than ${MAXIMUM_IMAGE_BYTES}`;
+  const { width, height } = jpegDimensions(bytes);
+  if (width > MAXIMUM_IMAGE_WIDTH || height > MAXIMUM_IMAGE_HEIGHT) return `image is ${width}x${height}, larger than the ${MAXIMUM_IMAGE_WIDTH}x${MAXIMUM_IMAGE_HEIGHT} grid`;
+  return null;
+}
+
 function historyLimitReached(error) {
   return /rows.?read|SQLITE_FULL|daily.*limit|free.*limit|history read budget/i.test(String(error));
 }
@@ -63,6 +103,8 @@ export class LunchLine extends DurableObject {
     this.exportChunksReady = false;
     this.historyBudgetReconciliation = null;
     this.chartTiles = new Map();
+    this.recentFeedbackTimes = [];
+    this.lastImageRejectionLoggedAt = 0;
     // the free plan's daily rows-read quota makes every sql call throw, even CREATE TABLE IF NOT EXISTS.
     // a throw here would kill the object and with it the live feed (11/20), so storage failures only stop recording
     try {
@@ -342,9 +384,18 @@ export class LunchLine extends DurableObject {
     return body;
   }
 
-  // anonymous: only the time and the text are kept
+  // anonymous: only the time and the text are kept. returns false once the hourly or daily cap is reached
   addFeedback(message) {
-    this.ctx.storage.sql.exec("INSERT INTO feedback (submitted_at, message) VALUES (?, ?)", Date.now(), message);
+    const now = Date.now();
+    const day = Math.floor(now / 86400000);
+    this.recentFeedbackTimes = this.recentFeedbackTimes.filter((time) => time > now - 3600000);
+    const today = this.ctx.storage.kv.get("feedback-per-day");
+    const countToday = today?.day === day ? today.count : 0;
+    if (this.recentFeedbackTimes.length >= MAXIMUM_FEEDBACK_PER_HOUR || countToday >= MAXIMUM_FEEDBACK_PER_DAY) return false;
+    this.ctx.storage.sql.exec("INSERT INTO feedback (submitted_at, message) VALUES (?, ?)", now, message);
+    this.ctx.storage.kv.put("feedback-per-day", { day, count: countToday + 1 });
+    this.recentFeedbackTimes.push(now);
+    return true;
   }
 
   feedback() {
@@ -367,9 +418,21 @@ export class LunchLine extends DurableObject {
     }
     update.received_at = Date.now();
     // nothing raw is kept or broadcast (Eric Spross, 2026-11-12: no recording of identifiable people).
-    // only a camera build that pixelates on the pi marks its `jpeg` with `pixel_block_size`; an older build's raw `jpeg` is dropped
+    // the jpeg must be the block grid itself; anything larger (a raw frame, an upscaled or finer-grained one) is dropped
     const { raw_jpeg, ...forViewers } = update;
-    if (typeof update.pixel_block_size !== "number") delete forViewers.jpeg;
+    let rejection;
+    try {
+      rejection = gridImageRejection(update.jpeg);
+    } catch (error) {
+      rejection = String(error);
+    }
+    if (rejection !== null) {
+      delete forViewers.jpeg;
+      if (rejection !== "no image" && update.received_at - this.lastImageRejectionLoggedAt > 60000) {
+        this.lastImageRejectionLoggedAt = update.received_at;
+        console.error(`camera image dropped: ${rejection}`);
+      }
+    }
     this.latestUpdate = JSON.stringify(forViewers);
     for (const viewer of this.ctx.getWebSockets("viewer")) viewer.send(this.latestUpdate);
     if (update.received_at - this.lastRecordedAt < RECORD_INTERVAL_MILLISECONDS) return;
@@ -541,6 +604,19 @@ async function latestUpdateJson(env) {
   });
 }
 
+// every edge location asks the durable object at most once per API_CACHE_SECONDS per endpoint
+async function cachedApiResponse(path, env, ctx) {
+  const cacheRequest = new Request(`https://nuevasocratica.com${path}`, { method: "GET" });
+  const cached = await caches.default.match(cacheRequest);
+  if (cached) return cached;
+  const response = await apiResponse(path, env);
+  if (!response.ok) return response;
+  const cacheable = new Response(response.body, response);
+  cacheable.headers.set("cache-control", `public, max-age=${API_CACHE_SECONDS}`);
+  ctx.waitUntil(caches.default.put(cacheRequest, cacheable.clone()));
+  return cacheable;
+}
+
 async function apiResponse(path, env) {
   const latestJson = await latestUpdateJson(env);
   if (latestJson === null) return new Response("no camera update yet", { status: 503, headers: API_HEADERS });
@@ -563,7 +639,7 @@ async function apiResponse(path, env) {
       frame_width: update.frame_width,
       frame_height: update.frame_height,
       cpu_temperature_celsius: update.cpu_temperature_celsius ?? null,
-      note: "computer vision estimate from a crowd density model; it undercounts dense or occluded lines, so read it as a gauge of line length",
+      note: "computer vision estimate from a crowd density model; it undercounts dense or occluded lines, so read it as a gauge of line length. image.jpg is the pixel grid itself (one pixel per block), so scale it up with nearest-neighbor",
     },
     { headers: API_HEADERS }
   );
@@ -599,16 +675,24 @@ export default {
         return response;
       });
     }
-    if (path === `${BASE_PATH}/api/count` || path === `${BASE_PATH}/api/image.jpg`) return apiResponse(path, env);
+    if (path === `${BASE_PATH}/api/count` || path === `${BASE_PATH}/api/image.jpg`) return cachedApiResponse(path, env, ctx);
 
     // POST {"message": "..."} from the page's feedback box. GET lists it all, newest first, with the bearer token
     if (path === `${BASE_PATH}/feedback`) {
       if (request.method === "POST") {
-        const message = String((await request.json()).message ?? "").trim();
+        let body;
+        try {
+          body = await request.json();
+        } catch {
+          return new Response("expected a json body like {\"message\": \"...\"}", { status: 400 });
+        }
+        const message = String(body?.message ?? "").trim();
         if (message === "" || message.length > MAXIMUM_FEEDBACK_CHARACTERS) {
           return new Response(`feedback must be 1 to ${MAXIMUM_FEEDBACK_CHARACTERS} characters`, { status: 400 });
         }
-        await lunchLineFor(env).addFeedback(message);
+        if (!(await lunchLineFor(env).addFeedback(message))) {
+          return new Response("too much feedback right now, try again later", { status: 429, headers: { "retry-after": "3600" } });
+        }
         ctx.waitUntil(notifyDiscord(env, message));
         return new Response(null, { status: 204 });
       }

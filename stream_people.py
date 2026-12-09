@@ -105,7 +105,7 @@ class LiveFeed:
         self.connection = None
 
 
-# the public page only ever gets this version: 14 px = a 45x34 grid on a 640x480 frame (was 20 until 11/16)
+# the public page only ever gets the grid: 14 px = 45x34 on a 640x480 frame (was 20 until 11/16). web/src/index.js MAXIMUM_IMAGE_* must allow it
 PIXEL_BLOCK_SIZE = 14
 
 
@@ -114,11 +114,10 @@ def block_grid(frame):
     return cv2.resize(frame, (max(1, frame_width // PIXEL_BLOCK_SIZE), max(1, frame_height // PIXEL_BLOCK_SIZE)), interpolation=cv2.INTER_AREA)
 
 
-def pixelated_jpeg(frame):
-    frame_height, frame_width = frame.shape[:2]
-    small = block_grid(frame)
-    blocky = cv2.resize(small, (frame_width, frame_height), interpolation=cv2.INTER_NEAREST)
-    return cv2.imencode(".jpg", blocky, [cv2.IMWRITE_JPEG_QUALITY, 70])[1].tobytes()
+def grid_jpeg(frame):
+    """the block grid itself, one pixel per block. the worker drops any image bigger than the grid, so it can verify
+    from the jpeg header that nothing finer ever reaches the site; the page scales it up with crisp edges."""
+    return cv2.imencode(".jpg", block_grid(frame), [cv2.IMWRITE_JPEG_QUALITY, 90])[1].tobytes()
 
 
 def cpu_temperature_celsius():
@@ -194,8 +193,8 @@ def build_update(frame, crowd_estimate, counted_at):
         "count": round(crowd_estimate),
         "counted_at": counted_at,  # the count lags the image: it comes from the newest frame the background counter finished
         "cpu_temperature_celsius": cpu_temperature_celsius(),
-        # the raw frame never leaves the pi; the site only shows a jpeg marked with its pixel_block_size
-        "jpeg": base64.b64encode(pixelated_jpeg(frame)).decode("ascii"),
+        # the raw frame never leaves the pi; only the block grid does
+        "jpeg": base64.b64encode(grid_jpeg(frame)).decode("ascii"),
         "pixel_block_size": PIXEL_BLOCK_SIZE,
         "people": [],  # no per-person boxes since 11/16: yolo only found unoccluded people and topped out ~10
     }

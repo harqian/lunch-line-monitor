@@ -61,7 +61,8 @@
     background: var(--frame-floor);
     overflow: hidden;
   }
-  .frame img { position: absolute; inset: 0; width: 100%; height: 100%; display: block; }
+  /* the image is the block grid itself (45x34 pixels), drawn as crisp blocks */
+  .frame img { position: absolute; inset: 0; width: 100%; height: 100%; display: block; image-rendering: pixelated; }
   body.offline .frame img { opacity: 0.35; }
   body.offline .count, body.offline .count-label { opacity: 0.35; }  /* a stale count must not read as current */
   .frame-empty { position: absolute; inset: 0; display: grid; place-items: center; font-family: var(--mono); font-size: 14px; color: var(--ink-faint); }
@@ -151,8 +152,9 @@
       <div class="trend-tip" id="trend-tip" hidden></div>
     </div>
   </div>
-  <p class="disclaimer">The person-detection model runs at full resolution. The image below is pixelated to preserve privacy.</p>
-  <div class="frame" id="frame"><img id="frame-image" alt=""><div class="frame-empty" id="frame-empty">waiting for the camera</div></div>
+  <p class="disclaimer">The person-detection model runs at full resolution on the camera. The image below is pixelated on the camera before it is sent; only these blocks ever leave it.</p>
+  <!-- ph-no-capture: posthog session replay never records the camera frames -->
+  <div class="frame ph-no-capture" id="frame"><img id="frame-image" alt=""><div class="frame-empty" id="frame-empty">waiting for the camera</div></div>
   <form class="feedback" id="feedback-form">
     <label class="feedback-title" for="feedback-message">feedback? ideas, bugs, wrong counts (anonymous)</label>
     <textarea id="feedback-message" maxlength="2000" placeholder="tell the socratica club what you think"></textarea>
