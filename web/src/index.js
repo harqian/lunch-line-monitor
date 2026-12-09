@@ -494,7 +494,8 @@ async function notifyDiscord(env, message) {
     headers: { "content-type": "application/json" },
     body: JSON.stringify({
       // the text is anonymous public input: an embed plus no allowed mentions keeps it from pinging @everyone or anyone else
-      embeds: [{ title: "new lunch line monitor feedback", description: message, timestamp: new Date().toISOString(), url: "https://nuevasocratica.com/lunch-line-monitor" }],
+      // inside a code block discord renders no markdown, so anonymous text can't post clickable links or fake formatting
+      embeds: [{ title: "new lunch line monitor feedback", description: "```\n" + message.replaceAll("`", "\u02cb") + "\n```", timestamp: new Date().toISOString(), url: "https://nuevasocratica.com/lunch-line-monitor" }],
       allowed_mentions: { parse: [] },
     }),
   });
@@ -506,8 +507,13 @@ function lunchLineFor(env) {
 }
 
 // GET /lunch-line-monitor/history?hours=24[&format=json]: one row per ~2 s of camera updates
+// whole hours only, so arbitrary fractions can't each miss the cache and spend history reads
+function requestedHistoryHours(url) {
+  return Math.ceil(Number(url.searchParams.get("hours") ?? 24));
+}
+
 async function historyResponse(url, env) {
-  const hours = Number(url.searchParams.get("hours") ?? 24);
+  const hours = requestedHistoryHours(url);
   if (!Number.isFinite(hours) || hours <= 0 || hours > MAXIMUM_HISTORY_HOURS) {
     return new Response(`hours must be a finite number greater than 0 and at most ${MAXIMUM_HISTORY_HOURS}`, { status: 400 });
   }
@@ -664,7 +670,7 @@ export default {
       return cachedHistoryResponse(cacheUrl, cacheSeconds, ctx, () => chartResponse(bucketSeconds, tile, env));
     }
     if (path === `${BASE_PATH}/history`) {
-      const hours = Number(url.searchParams.get("hours") ?? 24);
+      const hours = requestedHistoryHours(url);
       if (!Number.isFinite(hours) || hours <= 0 || hours > MAXIMUM_HISTORY_HOURS) return historyResponse(url, env);
       const cacheUrl = new URL(`https://nuevasocratica.com${BASE_PATH}/history`);
       cacheUrl.searchParams.set("hours", String(hours));
